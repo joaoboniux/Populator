@@ -1,0 +1,13 @@
+{
+  "name": "Populator",
+  "id": "populator-product-cards",
+  "api": "1.0.0",
+  "main": "dist/code.js",
+  "ui": "dist/ui.html",
+  "editorType": ["figma"],
+  "networkAccess": {
+    "allowedDomains": ["*"],
+    "devAllowedDomains": ["*"],
+    "reasoning": "Fetch de CSV publicado em planilhas do Google Sheets."
+  }
+}
