@@ -89,6 +89,7 @@ const TAG_ALIAS_TO_KEY: Record<string, TagToggleKey> = {
 
 const $url = document.getElementById("csv-url") as HTMLInputElement;
 const $categoriaSelect = document.getElementById("categoria-select") as HTMLSelectElement;
+const $produtoSelect = document.getElementById("produto-select") as HTMLSelectElement;
 const $btn = document.getElementById("btn-populate") as HTMLButtonElement;
 const $status = document.getElementById("status") as HTMLDivElement;
 
@@ -292,6 +293,41 @@ function renderCategorySelect(produtos: Produto[]): void {
   $categoriaSelect.value = hasCurrent ? current : "";
 }
 
+const PRODUTO_TITLE_MAX = 32;
+const PRODUTO_DEFAULT_OPTION = '<option value="">Todos (aleatório)</option>';
+
+function truncateTitle(title: string): string {
+  const chars = Array.from(title);
+  if (chars.length <= PRODUTO_TITLE_MAX) return title;
+  return chars.slice(0, PRODUTO_TITLE_MAX).join("").replace(/\s+$/, "") + "…";
+}
+
+function getProdutosDaCategoria(produtos: Produto[]): Produto[] {
+  const categoria = $categoriaSelect.value;
+  if (!categoria) return produtos;
+  return produtos.filter((p) => normalizeCategoryToken(p.categoria) === categoria);
+}
+
+function renderProdutoSelect(produtos: Produto[]): void {
+  const current = $produtoSelect.value;
+  const visiveis = new Set(getProdutosDaCategoria(produtos));
+
+  $produtoSelect.innerHTML = PRODUTO_DEFAULT_OPTION;
+
+  // value = índice em `produtos`, pois títulos podem se repetir.
+  produtos.forEach((p, i) => {
+    if (!visiveis.has(p)) return;
+    const el = document.createElement("option");
+    el.value = String(i);
+    el.textContent = truncateTitle(p.titulo);
+    el.title = p.titulo;
+    $produtoSelect.appendChild(el);
+  });
+
+  const hasCurrent = Array.from($produtoSelect.options).some((o) => o.value === current);
+  $produtoSelect.value = hasCurrent ? current : "";
+}
+
 function emptyTagState(): Record<TagToggleKey, boolean> {
   return {
     tag_promocional: false,
@@ -434,11 +470,103 @@ function shuffleProdutos(items: Produto[]): Produto[] {
   return arr;
 }
 
-// ---------- Fetch paralelo com múltiplos fallbacks ----------
-// Todas as tentativas rodam ao mesmo tempo — a primeira que responder vence.
-// Isso evita somar os timeouts em sequência.
+// ---------- Estratégia de fetch em camadas ----------
+//
+// Nota: JSONP via <script> NÃO funciona no contexto de plugin Figma porque
+// a CSP da iframe restringe script-src (connect-src é liberado por
+// networkAccess, mas não script-src). Por isso, usamos apenas fetch/XHR.
+//
+// Para Google Sheets, tentamos em paralelo:
+//   1. opensheet.elk.sh — API dedicada ao GSheets com CORS (*).
+//   2. sandbox          — main thread do plugin (pode variar por versão).
+// Se ambos falharem, usa proxies CORS como último recurso.
+// Para URLs não-Google: sandbox → proxies.
 
-function xhrGet(url: string, timeoutMs = 30_000): Promise<string> {
+// ---- Helpers de conversão JSON Array → CSV text ---------------------------
+
+function jsonArrayToCsv(rows: Record<string, unknown>[]): string {
+  if (!Array.isArray(rows) || !rows.length) throw new Error("Planilha vazia ou sem dados");
+  const first = rows[0];
+  if (typeof first !== "object" || first === null || "error" in first) {
+    throw new Error(String((first as Record<string, unknown>).error ?? "Erro retornado pela API"));
+  }
+  const headers = Object.keys(first);
+  return [headers, ...rows.map(r => headers.map(h => String(r[h] ?? "")))]
+    .map(row =>
+      row.map(v => (/[,"\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v)).join(",")
+    ).join("\n");
+}
+
+function extractSheetInfo(url: string): { sheetId: string; gidParam: string } | null {
+  const m = url.match(/docs\.google\.com\/spreadsheets\/d\/([^/?#]+)/);
+  if (!m) return null;
+  const gidM = url.match(/[?&]gid=(\d+)/);
+  return { sheetId: m[1], gidParam: gidM ? `&gid=${gidM[1]}` : "" };
+}
+
+// -- 1. opensheet.elk.sh (API dedicada ao Google Sheets, CORS habilitado) ---
+// Aceita índice numérico (1-based) ou nome da aba. Tenta vários em paralelo.
+
+function fetchCsvViaOpensheet(url: string): Promise<string> | null {
+  const info = extractSheetInfo(url);
+  if (!info) return null;
+  const { sheetId } = info;
+
+  // Nomes/índices mais comuns de primeira aba no Google Sheets
+  const tabs = ["1", "Sheet1", "Planilha1", "Plan1", "Página1", "0"];
+
+  const tryTab = (tab: string) =>
+    fetch(`https://opensheet.elk.sh/${sheetId}/${encodeURIComponent(tab)}`, { cache: "no-store" })
+      .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status} (aba "${tab}")`); return r.json(); })
+      .then((data: Record<string, unknown>[]) => jsonArrayToCsv(data));
+
+  // Todas as tentativas em paralelo — a primeira a funcionar vence
+  return Promise.any(tabs.map(t => tryTab(t))).catch((agg: unknown) => {
+    const msgs = agg instanceof AggregateError
+      ? agg.errors.map((e: unknown) => e instanceof Error ? e.message : String(e)).join(", ")
+      : String(agg);
+    throw new Error(`opensheet: ${msgs}`);
+  });
+}
+
+// -- 2. Fetch via sandbox ---------------------------------------------------
+
+function fetchCsvViaSandbox(url: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const requestId = Date.now();
+
+    const timer = setTimeout(() => {
+      window.removeEventListener("message", onMessage);
+      reject(new Error("sandbox: timeout 20s"));
+    }, 20_000);
+
+    function onMessage(event: MessageEvent) {
+      const msg = event.data?.pluginMessage;
+      if (!msg || msg.type !== "csv-result" || msg.requestId !== requestId) return;
+      clearTimeout(timer);
+      window.removeEventListener("message", onMessage);
+      if (msg.error !== undefined && msg.error !== null) {
+        const errMsg = typeof msg.error === "string"
+          ? msg.error
+          : (typeof msg.error === "object"
+              ? (JSON.stringify(msg.error) ?? "Erro sandbox")
+              : String(msg.error));
+        reject(new Error(`sandbox: ${errMsg}`));
+      } else if (typeof msg.text === "string") {
+        resolve(msg.text);
+      } else {
+        reject(new Error("sandbox: resposta inválida"));
+      }
+    }
+
+    window.addEventListener("message", onMessage);
+    parent.postMessage({ pluginMessage: { type: "fetch-csv", url, requestId } }, "*");
+  });
+}
+
+// -- 3. Proxies CORS (fallback genérico) ------------------------------------
+
+function xhrGet(url: string, timeoutMs = 20_000): Promise<string> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("GET", url, true);
@@ -454,49 +582,45 @@ function xhrGet(url: string, timeoutMs = 30_000): Promise<string> {
 }
 
 function makeFetchAttempt(u: string): Promise<string> {
-  return fetch(u).then((r) => {
+  return fetch(u, { cache: "no-store" }).then(r => {
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     return r.text();
   });
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`timeout ${timeoutMs}ms`)), timeoutMs);
-    promise
-      .then((v) => {
-        clearTimeout(timer);
-        resolve(v);
-      })
-      .catch((err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((res, rej) => {
+    const t = setTimeout(() => rej(new Error(`timeout ${ms}ms`)), ms);
+    p.then(v => { clearTimeout(t); res(v); }).catch(e => { clearTimeout(t); rej(e); });
   });
 }
 
-function fetchCsv(url: string): Promise<string> {
+function fetchCsvViaProxies(url: string): Promise<string> {
   const enc = encodeURIComponent(url);
-  const timeoutMs = 30_000;
+  const t = 20_000;
 
   const attempts: Array<{ label: string; p: Promise<string> }> = [
-    { label: "fetch direto",           p: withTimeout(makeFetchAttempt(url), timeoutMs) },
-    { label: "XHR direto",             p: xhrGet(url) },
-    { label: "fetch corsproxy.io",     p: withTimeout(makeFetchAttempt(`https://corsproxy.io/?url=${enc}`), timeoutMs) },
-    { label: "XHR corsproxy.io",       p: xhrGet(`https://corsproxy.io/?url=${enc}`) },
-    { label: "fetch allorigins/raw",   p: withTimeout(makeFetchAttempt(`https://api.allorigins.win/raw?url=${enc}`), timeoutMs) },
-    { label: "XHR allorigins/raw",     p: xhrGet(`https://api.allorigins.win/raw?url=${enc}`) },
+    { label: "fetch direto",         p: withTimeout(makeFetchAttempt(url), t) },
+    { label: "XHR direto",           p: xhrGet(url) },
+    { label: "fetch corsproxy.io",   p: withTimeout(makeFetchAttempt(`https://corsproxy.io/?url=${enc}`), t) },
+    { label: "XHR corsproxy.io",     p: xhrGet(`https://corsproxy.io/?url=${enc}`) },
+    { label: "fetch corsproxy.org",  p: withTimeout(makeFetchAttempt(`https://corsproxy.org/?${enc}`), t) },
+    { label: "XHR corsproxy.org",    p: xhrGet(`https://corsproxy.org/?${enc}`) },
+    { label: "fetch allorigins/raw", p: withTimeout(makeFetchAttempt(`https://api.allorigins.win/raw?url=${enc}`), t) },
+    { label: "XHR allorigins/raw",   p: xhrGet(`https://api.allorigins.win/raw?url=${enc}`) },
     {
       label: "fetch allorigins/json",
       p: withTimeout(
-        fetch(`https://api.allorigins.win/get?url=${enc}`)
-          .then((r) => r.json())
+        fetch(`https://api.allorigins.win/get?url=${enc}`, { cache: "no-store" })
+          .then(r => r.json())
           .then((d: { contents: string }) => d.contents),
-        timeoutMs
+        t
       ),
     },
-    { label: "fetch codetabs",         p: withTimeout(makeFetchAttempt(`https://api.codetabs.com/v1/proxy?quest=${enc}`), timeoutMs) },
-    { label: "XHR codetabs",           p: xhrGet(`https://api.codetabs.com/v1/proxy?quest=${enc}`) },
+    { label: "fetch codetabs",   p: withTimeout(makeFetchAttempt(`https://api.codetabs.com/v1/proxy?quest=${enc}`), t) },
+    { label: "XHR codetabs",     p: xhrGet(`https://api.codetabs.com/v1/proxy?quest=${enc}`) },
+    { label: "fetch htmldriven", p: withTimeout(makeFetchAttempt(`https://cors-proxy.htmldriven.com/?url=${enc}`), t) },
+    { label: "fetch thingproxy", p: withTimeout(makeFetchAttempt(`https://thingproxy.freeboard.io/fetch/${url}`), t) },
   ];
 
   return new Promise<string>((resolve, reject) => {
@@ -505,20 +629,72 @@ function fetchCsv(url: string): Promise<string> {
     const errors: string[] = [];
 
     for (const { label, p } of attempts) {
-      p.then((text) => {
+      p.then(text => {
         if (!settled) { settled = true; resolve(text); }
-      }).catch((err) => {
+      }).catch(err => {
         errors.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
         pending--;
         if (pending === 0 && !settled) {
-          reject(new Error(
-            `Não foi possível baixar o CSV após todas as tentativas. ` +
-            `Detalhes: ${errors.join("; ")}.`
-          ));
+          reject(new Error(errors.join("; ")));
         }
       });
     }
   });
+}
+
+// -- Orquestrador com coleta completa de erros ------------------------------
+
+async function fetchCsv(url: string): Promise<string> {
+  const isGoogleSheets = /docs\.google\.com\/spreadsheets/.test(url);
+  const layerErrors: string[] = [];
+
+  if (isGoogleSheets) {
+    // Camada 1: opensheet.elk.sh + sandbox em paralelo
+    try {
+      const candidates: Promise<string>[] = [
+        withTimeout(fetchCsvViaSandbox(url), 20_000),
+      ];
+      const opensheetP = fetchCsvViaOpensheet(url);
+      if (opensheetP) candidates.unshift(withTimeout(opensheetP, 20_000));
+
+      return await Promise.any(candidates);
+    } catch (agg) {
+      const msgs = agg instanceof AggregateError
+        ? agg.errors.map((e: unknown) => e instanceof Error ? e.message : String(e)).join("; ")
+        : agg instanceof Error ? agg.message : String(agg);
+      layerErrors.push(msgs);
+    }
+  } else {
+    try {
+      return await withTimeout(fetchCsvViaSandbox(url), 20_000);
+    } catch (e) {
+      layerErrors.push(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  // Camada final: proxies
+  try {
+    return await fetchCsvViaProxies(url);
+  } catch (e) {
+    const proxyMsg = e instanceof Error ? e.message : String(e);
+    const allErrors = [...layerErrors, proxyMsg].join("; ");
+
+    // Detecta se o opensheet retornou 400 em todas as abas →
+    // a planilha não tem "Qualquer pessoa com o link" ativo.
+    const opensheetGot400 = layerErrors.some(
+      msg => msg.includes("opensheet") && msg.includes("HTTP 400")
+    );
+
+    const guidance = opensheetGot400
+      ? `A planilha precisa ter o compartilhamento ativo:\n` +
+        `No Google Sheets → Arquivo › Compartilhar › Compartilhar com outras pessoas › ` +
+        `clique no ícone de link › selecione "Qualquer pessoa com o link" › Visualizador › Concluído.\n` +
+        `Após isso, tente popular novamente.`
+      : `Verifique se a planilha está compartilhada como "Qualquer pessoa com o link pode visualizar" ` +
+        `ou publicada na web (Arquivo › Compartilhar › Publicar na web).`;
+
+    throw new Error(`Não foi possível baixar o CSV. ${allErrors}\n\n${guidance}`);
+  }
 }
 
 async function loadProdutosFromUrl(url: string): Promise<{
@@ -532,6 +708,7 @@ async function loadProdutosFromUrl(url: string): Promise<{
   cachedUrl = url;
   cachedProdutos = built.produtos;
   renderCategorySelect(built.produtos);
+  renderProdutoSelect(built.produtos);
 
   return built;
 }
@@ -569,6 +746,7 @@ async function handlePopulate(): Promise<void> {
   if (cachedUrl === url && cachedProdutos.length > 0) {
     produtos = cachedProdutos;
     renderCategorySelect(produtos);
+    renderProdutoSelect(produtos);
   } else {
     setStatus("Baixando CSV...");
     try {
@@ -589,13 +767,7 @@ async function handlePopulate(): Promise<void> {
     return;
   }
 
-  const categoriaSelecionada = $categoriaSelect.value;
-  let produtosFiltrados = produtos;
-  if (categoriaSelecionada) {
-    produtosFiltrados = produtos.filter(
-      (p) => normalizeCategoryToken(p.categoria) === categoriaSelecionada
-    );
-  }
+  let produtosFiltrados = getProdutosDaCategoria(produtos);
 
   if (produtosFiltrados.length === 0) {
     const categoriaNome =
@@ -605,7 +777,15 @@ async function handlePopulate(): Promise<void> {
     return;
   }
 
-  produtosFiltrados = shuffleProdutos(produtosFiltrados);
+  const escolhido = $produtoSelect.value ? produtos[Number($produtoSelect.value)] : undefined;
+  if (escolhido && produtosFiltrados.includes(escolhido)) {
+    produtosFiltrados = [
+      escolhido,
+      ...shuffleProdutos(produtosFiltrados.filter((p) => p !== escolhido)),
+    ];
+  } else {
+    produtosFiltrados = shuffleProdutos(produtosFiltrados);
+  }
 
   setStatus(`Enviando ${produtosFiltrados.length} produto(s) ao Figma...`);
   // Prévia: mostra as variantes de imagem que serão aplicadas
@@ -630,6 +810,7 @@ async function handleUrlChanged(): Promise<void> {
     cachedUrl = "";
     cachedProdutos = [];
     $categoriaSelect.innerHTML = '<option value="">Todas</option>';
+    $produtoSelect.innerHTML = PRODUTO_DEFAULT_OPTION;
     return;
   }
 
@@ -676,6 +857,9 @@ window.addEventListener("message", (event) => {
 $btn.addEventListener("click", handlePopulate);
 $url.addEventListener("change", () => {
   void handleUrlChanged();
+});
+$categoriaSelect.addEventListener("change", () => {
+  renderProdutoSelect(cachedProdutos);
 });
 
 // Pede ao sandbox a URL salva

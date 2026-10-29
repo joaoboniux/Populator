@@ -75,6 +75,9 @@
         border: 1px solid var(--figma-color-border, #e5e5e5);
         border-radius: 4px;
         outline: none;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        overflow: hidden;
       }
 
       select:focus {
@@ -154,6 +157,13 @@
       <label for="categoria-select">Categoria</label>
       <select id="categoria-select">
         <option value="">Todas</option>
+      </select>
+    </div>
+
+    <div id="section-produto">
+      <label for="produto-select">Produto</label>
+      <select id="produto-select">
+        <option value="">Todos (aleatório)</option>
       </select>
     </div>
 

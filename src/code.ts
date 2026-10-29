@@ -470,6 +470,42 @@ figma.ui.onmessage = async (msg: { type: string; [k: string]: unknown }) => {
     return;
   }
 
+  // ---------- Fetch de CSV sem CORS ----------
+  // O sandbox (main thread) não possui as restrições de CORS do browser.
+  // Com networkAccess.allowedDomains: ["*"] no manifest, fetch funciona
+  // diretamente para qualquer URL, incluindo Google Sheets publicados.
+  if (msg.type === "fetch-csv") {
+    const url = msg.url as string;
+    const requestId = msg.requestId as number;
+    try {
+      const response = await fetch(url);
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status} ao acessar: ${url}`);
+      }
+      const text = await response.text();
+      figma.ui.postMessage({ type: "csv-result", requestId, text });
+    } catch (err) {
+      let error: string;
+      if (err instanceof Error) {
+        error = err.message;
+      } else if (typeof err === "string") {
+        error = err;
+      } else {
+        // O sandbox do Figma pode lançar objetos não-Error; tenta serializar
+        try {
+          const serialized = JSON.stringify(err);
+          error = serialized && serialized !== "{}"
+            ? `Erro ao fazer fetch: ${serialized}`
+            : "Falha na requisição (sandbox)";
+        } catch {
+          error = "Falha na requisição (erro não serializável)";
+        }
+      }
+      figma.ui.postMessage({ type: "csv-result", requestId, error });
+    }
+    return;
+  }
+
   if (msg.type === "populate") {
     try {
       const produtos = msg.produtos as Produto[] | undefined;
